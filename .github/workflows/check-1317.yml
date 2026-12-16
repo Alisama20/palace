@@ -44,7 +44,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-14 g++-14 gfortran-14 cmake pkg-config python3 \
-            openmpi-bin libopenmpi-dev libopenblas-serial-dev
+            openmpi-bin libopenmpi-dev libopenblas-serial-dev catch2
           mpirun --version
           cmake --version
 
@@ -122,6 +122,14 @@ jobs:
           if abs(s21 - (-2.242e-02)) > 2.0e-3:
               sys.exit("|S[2][1]| = %.4e dB, expected -2.242e-02 dB" % s21)
           EOF
+
+      - name: Build and run the wave port unit tests on 2 processes
+        shell: bash
+        run: |
+          cd palace-build/palace-build
+          make -j"$(nproc)" unit-tests
+          mpirun -np 2 --oversubscribe ./test/unit/unit-tests "[waveportimpedance]" 2>&1 | tee ../../case-1317/unit-tests.log
+          test "${PIPESTATUS[0]}" -eq 0
 
       - name: Upload the log and the output
         if: ${{ !cancelled() }}
