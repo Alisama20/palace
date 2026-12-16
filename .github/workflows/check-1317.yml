@@ -129,7 +129,9 @@ jobs:
         run: |
           cd palace-build/palace-build
           make -j"$(nproc)" unit-tests
-          mpirun -np 2 --oversubscribe ./test/unit/unit-tests "[waveportimpedance]" 2>&1 | tee ../../case-1317/unit-tests.log
+          exe="$(find . -type f -name unit-tests -perm -u+x | head -1)"
+          echo "unit-tests: ${exe}"
+          mpirun -np 2 --oversubscribe "${exe}" "[waveportimpedance]" 2>&1 | tee ../../case-1317/unit-tests.log
           test "${PIPESTATUS[0]}" -eq 0
 
       - name: Upload the log and the output
