@@ -70,6 +70,7 @@ jobs:
           cmake .. \
             -DCMAKE_INSTALL_PREFIX=$(pwd)/../palace-install \
             -DPALACE_WITH_ARPACK=ON \
+          -DPALACE_MFEM_USE_EXCEPTIONS=ON \
             -DPALACE_WITH_SLEPC=OFF \
             -DPALACE_WITH_SUPERLU=ON \
             -DPALACE_WITH_OPENMP=OFF
