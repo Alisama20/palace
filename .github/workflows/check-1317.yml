@@ -1,0 +1,132 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Builds Palace with ARPACK and runs the reproducer of awslabs/palace#1317 on 2 processes:
+# a wave port mode solve on a partition where a process has elements on the port but owns
+# none of its unknowns. The job fails if Palace fails.
+
+name: Check issue 1317 (wave port communicator)
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - fix-1317-port-comm
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-1317:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      # Open MPI gives one slot per physical core, and a runner has few: allow the 2
+      # processes of the reproducer on any number of cores, without binding them (Open MPI 4
+      # reads the OMPI_MCA_ settings, Open MPI 5 the PRTE_MCA_ ones).
+      OMPI_MCA_rmaps_base_oversubscribe: '1'
+      PRTE_MCA_rmaps_default_mapping_policy: ':oversubscribe'
+      OMPI_MCA_hwloc_base_binding_policy: none
+      PRTE_MCA_hwloc_default_binding_policy: none
+      CC: gcc-14
+      CXX: g++-14
+      FC: gfortran-14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: 'recursive'
+
+      - name: Install MPI, compilers and math libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 gfortran-14 cmake pkg-config python3 \
+            openmpi-bin libopenmpi-dev libopenblas-serial-dev
+          mpirun --version
+          cmake --version
+
+      # The dependencies of Palace (MFEM, hypre, SuperLU_DIST, ARPACK, ...) are built by the
+      # superbuild in palace-build, and installed in palace-install. Both are cached, keyed
+      # on what the dependency build depends on. Palace itself is built by a step which always
+      # runs (BUILD_ALWAYS), so a change of its sources rebuilds it on top of the restored
+      # build tree.
+      - name: Restore the dependency build
+        id: deps-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            palace-build
+            palace-install
+          key: deps-1317-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'extern/**', '.github/workflows/check-1317.yml') }}
+
+      - name: Build Palace with ARPACK
+        env:
+          CMAKE_BUILD_TYPE: Release
+        run: |
+          mkdir -p palace-build && cd palace-build
+          cmake .. \
+            -DCMAKE_INSTALL_PREFIX=$(pwd)/../palace-install \
+            -DPALACE_WITH_ARPACK=ON \
+            -DPALACE_WITH_SLEPC=OFF \
+            -DPALACE_WITH_SUPERLU=ON \
+            -DPALACE_WITH_OPENMP=OFF
+          make -j"$(nproc)"
+
+      # Save the dependency build whenever configure ran, even if building Palace failed, so
+      # that the next run does not build the dependencies again.
+      - name: Save the dependency build
+        if: ${{ !cancelled() && steps.deps-cache.outputs.cache-hit != 'true' && hashFiles('palace-build/Makefile') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            palace-build
+            palace-install
+          key: deps-1317-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'extern/**', '.github/workflows/check-1317.yml') }}
+
+      # The reproducer: the mesh, a partition with the hexahedron on the centre face of port 1
+      # on process 1 and all the others on process 0, and a driven simulation at 8 GHz with
+      # the wave port modes solved by ARPACK. The palace script runs the Palace executable
+      # with mpirun on 2 processes ("palace -np 2" is "mpirun -np 2 palace-<arch>.bin").
+      - name: Run the reproducer on 2 processes
+        shell: bash
+        run: |
+          export PATH=$GITHUB_WORKSPACE/palace-install/bin:$PATH
+          export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/palace-install/lib:$GITHUB_WORKSPACE/palace-install/lib64:$LD_LIBRARY_PATH
+          mkdir -p case-1317 && cd case-1317
+          python3 ../test/data/waveport_unowned_dofs/make_case.py
+          palace -np 2 waveguide.json 2>&1 | tee palace.log
+          # The exit code of palace (not of tee): the job fails if Palace fails.
+          test "${PIPESTATUS[0]}" -eq 0
+
+      # The S-parameters do not depend on the partition or the eigenvalue solver: |S[2][1]| =
+      # -2.242e-02 dB with ARPACK on the default partition and with SLEPc on this one.
+      - name: Check the S-parameters
+        shell: bash
+        run: |
+          cd case-1317
+          python3 - << 'EOF'
+          import csv
+          import pathlib
+          import sys
+
+          files = sorted(pathlib.Path(".").rglob("port-S.csv"))
+          if len(files) != 1:
+              sys.exit("Expected one port-S.csv, found: %s" % files)
+          rows = list(csv.reader(files[0].open()))
+          header = [h.strip() for h in rows[0]]
+          s21 = float(rows[1][header.index("|S[2][1]| (dB)")])
+          print("|S[2][1]| = %.4e dB" % s21)
+          if abs(s21 - (-2.242e-02)) > 2.0e-3:
+              sys.exit("|S[2][1]| = %.4e dB, expected -2.242e-02 dB" % s21)
+          EOF
+
+      - name: Upload the log and the output
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: case-1317
+          path: case-1317
+          if-no-files-found: ignore
