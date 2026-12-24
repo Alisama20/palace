@@ -1,0 +1,144 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Builds Palace with ARPACK and runs the cases of awslabs/palace#1393 (a process without
+# unknowns in an eigenmode and in a boundary mode simulation) with and without the change.
+
+name: Check issue 1393 (ARPACK without unknowns)
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - check-1393
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-1393:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      # Open MPI gives one slot per physical core, and a runner has few: allow the 2
+      # processes of the reproducer on any number of cores, without binding them (Open MPI 4
+      # reads the OMPI_MCA_ settings, Open MPI 5 the PRTE_MCA_ ones).
+      OMPI_MCA_rmaps_base_oversubscribe: '1'
+      PRTE_MCA_rmaps_default_mapping_policy: ':oversubscribe'
+      OMPI_MCA_hwloc_base_binding_policy: none
+      PRTE_MCA_hwloc_default_binding_policy: none
+      CC: gcc-14
+      CXX: g++-14
+      FC: gfortran-14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: 'recursive'
+          fetch-depth: 4
+
+      - name: Install MPI, compilers and math libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 gfortran-14 cmake pkg-config python3 \
+            openmpi-bin libopenmpi-dev libopenblas-serial-dev catch2
+          mpirun --version
+          cmake --version
+
+      # The dependencies of Palace (MFEM, hypre, SuperLU_DIST, ARPACK, ...) are built by the
+      # superbuild in palace-build, and installed in palace-install. Both are cached, keyed
+      # on what the dependency build depends on. Palace itself is built by a step which always
+      # runs (BUILD_ALWAYS), so a change of its sources rebuilds it on top of the restored
+      # build tree.
+      - name: Restore the dependency build
+        id: deps-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            palace-build
+            palace-install
+          key: deps-1393-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'extern/**', '.github/workflows/check-1393.yml') }}
+
+      - name: Build Palace with ARPACK
+        env:
+          CMAKE_BUILD_TYPE: Release
+        run: |
+          mkdir -p palace-build && cd palace-build
+          cmake .. \
+            -DCMAKE_INSTALL_PREFIX=$(pwd)/../palace-install \
+            -DPALACE_WITH_ARPACK=ON \
+            -DPALACE_MFEM_USE_EXCEPTIONS=ON \
+            -DPALACE_WITH_SLEPC=OFF \
+            -DPALACE_WITH_SUPERLU=ON \
+            -DPALACE_WITH_OPENMP=OFF
+          make -j"$(nproc)"
+
+      # Save the dependency build whenever configure ran, even if building Palace failed, so
+      # that the next run does not build the dependencies again.
+      - name: Save the dependency build
+        if: ${{ !cancelled() && steps.deps-cache.outputs.cache-hit != 'true' && hashFiles('palace-build/Makefile') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            palace-build
+            palace-install
+          key: deps-1393-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'extern/**', '.github/workflows/check-1393.yml') }}
+
+      - name: Run the cases of the issue
+        shell: bash
+        run: |
+          export PATH=$GITHUB_WORKSPACE/palace-install/bin:$PATH
+          export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/palace-install/lib:$GITHUB_WORKSPACE/palace-install/lib64:$LD_LIBRARY_PATH
+          mkdir -p case-1393 && cd case-1393
+          python3 ../test/data/arpack_empty_process/make_waveguide.py
+          python3 ../test/data/arpack_empty_process/make_bm.py
+          python3 ../test/data/arpack_empty_process/cases.py write
+          fail=0
+          while read -r name np; do
+            echo "== ${name} on ${np}"
+            timeout 300 palace -np "${np}" "${name}.json" > "${name}.log" 2>&1 || { fail=1; tail -40 "${name}.log"; }
+          done < cases.txt
+          python3 ../test/data/arpack_empty_process/cases.py compare || fail=1
+          exit $fail
+
+      - name: Build and run the eigensolver unit tests
+        shell: bash
+        run: |
+          cd palace-build/palace-build
+          make -j"$(nproc)" unit-tests
+          exe="$(find . -type f -name palace-unit-tests -perm -u+x | head -1)"
+          test -n "${exe}"
+          for np in 1 2 3 4; do
+            for tag in "[nleps]" "[waveportimpedance]"; do
+              echo "== ${tag} on ${np}"
+              mpirun -np ${np} --oversubscribe "${exe}" "${tag}" 2>&1 | tee -a ../../case-1393/unit-tests.log | tail -4
+              test "${PIPESTATUS[0]}" -eq 0
+            done
+          done
+
+      - name: Control, the solver of main aborts on both cases
+        shell: bash
+        run: |
+          export PATH=$GITHUB_WORKSPACE/palace-install/bin:$PATH
+          export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/palace-install/lib:$GITHUB_WORKSPACE/palace-install/lib64:$LD_LIBRARY_PATH
+          git show HEAD~2:palace/linalg/arpack.cpp > palace/linalg/arpack.cpp
+          git diff --stat
+          (cd palace-build && make -j"$(nproc)") > control-build.log 2>&1 || { tail -40 control-build.log; exit 1; }
+          cd case-1393
+          for name in eigen_part guide2d_part; do
+            if timeout 300 palace -np 2 "${name}.json" > "control_${name}.log" 2>&1; then
+              echo "${name}: the control did not fail"; exit 1
+            fi
+            grep -h "without unknowns" "control_${name}.log"
+          done
+
+      - name: Upload the log and the output
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: case-1393
+          path: case-1393
+          if-no-files-found: ignore
