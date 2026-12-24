@@ -61,6 +61,7 @@ jobs:
             palace-build
             palace-install
           key: deps-1393-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'extern/**', '.github/workflows/check-1393.yml') }}
+          restore-keys: deps-1393-${{ runner.os }}-
 
       - name: Build Palace with ARPACK
         env:
@@ -99,7 +100,7 @@ jobs:
           fail=0
           while read -r name np; do
             echo "== ${name} on ${np}"
-            timeout 300 palace -np "${np}" "${name}.json" > "${name}.log" 2>&1 || { fail=1; tail -40 "${name}.log"; }
+            timeout 300 palace -np "${np}" "${name}.json" < /dev/null > "${name}.log" 2>&1 || { fail=1; tail -40 "${name}.log"; }
           done < cases.txt
           python3 ../test/data/arpack_empty_process/cases.py compare || fail=1
           exit $fail
@@ -124,7 +125,7 @@ jobs:
         run: |
           export PATH=$GITHUB_WORKSPACE/palace-install/bin:$PATH
           export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/palace-install/lib:$GITHUB_WORKSPACE/palace-install/lib64:$LD_LIBRARY_PATH
-          git show HEAD~2:palace/linalg/arpack.cpp > palace/linalg/arpack.cpp
+          git show 4050f9e02:palace/linalg/arpack.cpp > palace/linalg/arpack.cpp
           git diff --stat
           (cd palace-build && make -j"$(nproc)") > control-build.log 2>&1 || { tail -40 control-build.log; exit 1; }
           cd case-1393
